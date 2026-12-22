@@ -92,12 +92,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         slug = runtime.coordinator.duid_slug
         entry.async_on_unload(runtime.fast_map.async_start())
         entry.async_on_unload(runtime.settings.async_start())
-        # First fetches run in the background: entities start unavailable and
-        # light up as the stores fill.
-        entry.async_create_task(
+        # First fetches run as background tasks (Home Assistant waits for ordinary
+        # tasks before it finishes starting, and these are up to 26 reads from the
+        # vacuum, 10 s each when it does not answer): entities start unavailable
+        # and light up as the stores fill.
+        entry.async_create_background_task(
             hass, runtime.settings.async_refresh(), f"{DOMAIN}_settings_{slug}"
         )
-        entry.async_create_task(
+        entry.async_create_background_task(
             hass, runtime.history.async_refresh(force=True), f"{DOMAIN}_history_{slug}"
         )
 
