@@ -1,12 +1,10 @@
-"""Test harness for the scheduling code.
+"""Test harness.
 
-The full integration needs the core Roborock integration and python-roborock,
-which are not required to test schedules. The package is registered without
-running its __init__, and the few modules that would pull those in (entity,
-raw_commands, runtime) are replaced by minimal stand-ins before services.py
-is imported.
+The package is registered without running its __init__ (which needs the whole
+integration set up); everything else is imported for real, including
+python-roborock and the core Roborock integration's modules.
 
-Run (needs pytest-homeassistant, the harness shipped with Home Assistant core):
+Run (needs pytest-homeassistant and requirements-test.txt):
 
     pytest tests
 """
@@ -23,41 +21,38 @@ ROOT = Path(__file__).resolve().parent.parent
 PKG = "custom_components.roborock_live_map"
 
 
-def _module(name: str, **attrs) -> types.ModuleType:
+def _package(name: str, path: Path) -> types.ModuleType:
     module = types.ModuleType(name)
-    module.__dict__.update(attrs)
+    module.__path__ = [str(path)]
     sys.modules[name] = module
     return module
 
 
-def _install_stubs() -> None:
+def _register_package() -> None:
     if PKG in sys.modules:
         return
-    ccs = _module("custom_components", __path__=[str(ROOT / "custom_components")])
-    pkg = _module(PKG, __path__=[str(ROOT / "custom_components" / "roborock_live_map")])
-    ccs.roborock_live_map = pkg
-
-    async def run_command(action, description):
-        return await action
-
-    class VacuumRuntime:  # stand-in: only what the WebSocket commands touch
-        def __init__(self, schedules):
-            self.schedules = schedules
-            self.remote = None
-
-    def runtime_for_entity(hass, entity_id):
-        return hass.data.get("test_runtimes", {}).get(entity_id)
-
-    _module(f"{PKG}.entity", run_command=run_command)
-    _module(f"{PKG}.raw_commands")
-    _module(
-        f"{PKG}.runtime",
-        VacuumRuntime=VacuumRuntime,
-        all_runtimes=lambda hass: list(hass.data.get("test_runtimes", {}).values()),
-        runtime_for_entity=runtime_for_entity,
-    )
+    ccs = _package("custom_components", ROOT / "custom_components")
+    ccs.roborock_live_map = _package(PKG, ROOT / "custom_components" / "roborock_live_map")
 
 
-_install_stubs()
+_register_package()
 
 
+@pytest.fixture
+async def make_rig(hass, freezer):
+    """Build started rigs (see fake_robot); all are stopped at teardown."""
+    from fake_robot import FakeRobot, Rig, settle
+
+    freezer.move_to("2026-10-28 12:00:00+00:00")
+    rigs = []
+
+    async def _make(robot: FakeRobot | None = None) -> Rig:
+        rig = Rig(hass, freezer, robot or FakeRobot())
+        rigs.append(rig)
+        await rig.start()
+        return rig
+
+    yield _make
+    for rig in rigs:
+        rig.stop()
+    await settle(hass)

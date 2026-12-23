@@ -117,11 +117,9 @@ class RoborockLiveMapImage(RoborockLiveMapEntity, ImageEntity):
 class CleanHistoryMapImage(RoborockLiveMapEntity, ImageEntity):
     """The map of the clean-history record selected in the Clean history select.
 
-    Sourcing note: the historical map rides get_clean_record_map over the
-    dedicated map RPC channel. The self-hosted local_roborock_server does not
-    currently answer that command (it times out while get_map_v1 on the same
-    channel returns in ~1 s), so until it does, this entity stays unavailable
-    and map_error explains why.
+    Shows the map saved when that clean ended. A record without one is asked
+    from the robot, which the self-hosted server does not answer: the entity is
+    then unavailable and map_error explains why.
     """
 
     _attr_name = "Clean history map"
@@ -137,7 +135,7 @@ class CleanHistoryMapImage(RoborockLiveMapEntity, ImageEntity):
         )
         ImageEntity.__init__(self, hass)
         self._history = runtime.history
-        self._cached_content: Any | None = None
+        self._cached_image: bytes | None = None
         self._attr_image_last_updated = dt_util.utcnow()
 
     async def async_added_to_hass(self) -> None:
@@ -153,21 +151,20 @@ class CleanHistoryMapImage(RoborockLiveMapEntity, ImageEntity):
     @callback
     def _handle_history_update(self) -> None:
         """Bump the image timestamp only when a different map arrives."""
-        content = self._history.map_content
-        if content is not self._cached_content:
-            self._cached_content = content
+        image = self._history.image
+        if image is not self._cached_image:
+            self._cached_image = image
             self._attr_image_last_updated = dt_util.utcnow()
         self.async_write_ha_state()
 
     @property
     def available(self) -> bool:
         """Available while the selected record has a rendered map."""
-        return super().available and self._history.map_content is not None
+        return super().available and self._history.image is not None
 
     async def async_image(self) -> bytes | None:
         """Return the rendered map of the selected record."""
-        content = self._history.map_content
-        return content.image_content if content is not None else None
+        return self._history.image
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:

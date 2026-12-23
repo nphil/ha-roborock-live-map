@@ -17,7 +17,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from . import raw_commands as raw
-from .entity import RoborockLiveMapEntity, run_command
+from .entity import RoborockLiveMapEntity
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -71,7 +71,7 @@ class BackUpMapButton(RuntimeButton):
 
     async def async_press(self) -> None:
         """Back up the current map and record its timestamp."""
-        await run_command(raw.backup_map(self._command), "Map backup")
+        await self._run(raw.backup_map(self._command))
         try:
             ts = await raw.get_backup_timestamp(self._command)
         except Exception as err:  # noqa: BLE001 - the backup itself succeeded
@@ -94,7 +94,7 @@ class RestoreMapBackupButton(RuntimeButton):
 
     async def async_press(self) -> None:
         """Restore the backup, then re-read the map and raw settings."""
-        await run_command(raw.restore_map_backup(self._command), "Map restore")
+        await self._run(raw.restore_map_backup(self._command))
         await self._after_press(refresh_map=True)
         await self._runtime.settings.async_refresh()
 
@@ -113,9 +113,7 @@ class EmptyDustbinButton(RuntimeButton):
 
     async def async_press(self) -> None:
         """Start a dust-emptying cycle."""
-        await run_command(
-            self._command.send(RoborockCommand.APP_START_COLLECT_DUST, []), "Empty dustbin"
-        )
+        await self._run(self._command.send(RoborockCommand.APP_START_COLLECT_DUST, []))
         await self._after_press()
 
 
@@ -133,7 +131,7 @@ class WashMopButton(RuntimeButton):
 
     async def async_press(self) -> None:
         """Start a mop-wash cycle."""
-        await run_command(self._command.send(RoborockCommand.APP_START_WASH, []), "Wash mop")
+        await self._run(self._command.send(RoborockCommand.APP_START_WASH, []))
         await self._after_press()
 
 
@@ -151,7 +149,7 @@ class StartDryingButton(RuntimeButton):
 
     async def async_press(self) -> None:
         """Start a drying cycle."""
-        await run_command(raw.start_drying(self._command), "Start drying")
+        await self._run(raw.start_drying(self._command))
         await self._after_press()
 
 
@@ -169,5 +167,5 @@ class StopDryingButton(RuntimeButton):
 
     async def async_press(self) -> None:
         """Stop the drying cycle."""
-        await run_command(raw.stop_drying(self._command), "Stop drying")
+        await self._run(raw.stop_drying(self._command))
         await self._after_press()

@@ -16,7 +16,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from . import raw_commands as raw
-from .entity import RoborockSettingsEntity, run_command
+from .entity import RoborockSettingsEntity
 
 PARALLEL_UPDATES = 0
 
@@ -63,16 +63,12 @@ class CarpetBoostSwitch(RoborockSettingsEntity, SwitchEntity):
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Enable carpet boost, preserving the tuned motor fields."""
-        merged = await run_command(
-            raw.set_carpet_boost_enable(self._command, True), "Carpet boost on"
-        )
+        merged = await self._run(raw.set_carpet_boost_enable(self._command, True))
         self._settings.apply_carpet_boost(merged)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Disable carpet boost, preserving the tuned motor fields."""
-        merged = await run_command(
-            raw.set_carpet_boost_enable(self._command, False), "Carpet boost off"
-        )
+        merged = await self._run(raw.set_carpet_boost_enable(self._command, False))
         self._settings.apply_carpet_boost(merged)
 
 
@@ -112,10 +108,10 @@ class AutoDrySwitch(RoborockSettingsEntity, SwitchEntity):
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Enable auto-dry after mop washing."""
-        await run_command(raw.set_auto_dry(self._command, True), "Auto dry on")
+        await self._run(raw.set_auto_dry(self._command, True))
         self._settings.apply_dryer({"status": 1})
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Disable auto-dry after mop washing."""
-        await run_command(raw.set_auto_dry(self._command, False), "Auto dry off")
+        await self._run(raw.set_auto_dry(self._command, False))
         self._settings.apply_dryer({"status": 0})

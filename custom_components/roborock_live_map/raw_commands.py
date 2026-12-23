@@ -1,9 +1,10 @@
 """Raw V1 protocol commands not (yet) wrapped by python-roborock traits.
 
-Every format here was confirmed against Kevin (S7 MaxV Ultra, python-roborock
-7.4.2, served by the self-hosted local_roborock_server) with a live
-read -> set -> read-back -> restore round trip via tools/rbq.py before this
-module was written. Where the device echoes a value back differently than it
+The settings, map backup and room split/merge formats were confirmed on
+an S7 MaxV Ultra (python-roborock 7.4.2, served by the self-hosted
+local_roborock_server) with a live read -> set -> read-back -> restore round
+trip via tools/rbq.py. The zone, go-to and map limit formats have not been
+tried on the robot. Where the device echoes a value back differently than it
 was set, that is called out so callers never treat such a response as the
 source of truth for fields it silently drops.
 """
@@ -60,11 +61,9 @@ async def get_carpet_clean_mode(command: CommandTrait) -> int | None:
     return response.get("carpet_clean_mode")
 
 
-async def set_carpet_clean_mode(command: CommandTrait, mode_name: str) -> int:
-    """Set the carpet-when-mopping mode by name (avoid/lift_mop/ignore)."""
-    code = CARPET_CLEAN_MODES[mode_name]
+async def set_carpet_clean_mode(command: CommandTrait, code: int) -> None:
+    """Set the carpet-when-mopping mode code (see CARPET_CLEAN_MODES)."""
     await command.send(RoborockCommand.SET_CARPET_CLEAN_MODE, {"carpet_clean_mode": code})
-    return code
 
 
 # --- Dryer (APP_GET/SET_DRYER_SETTING, APP_SET_DRYER_STATUS) ----------------
@@ -214,6 +213,46 @@ async def set_room_settings_raw(command: CommandTrait, rows: list[dict[str, Any]
         for row in rows
     ]
     await command.send(RoborockCommand.SET_CUSTOMIZE_CLEAN_MODE, payload)
+
+
+# --- Starting a clean, going somewhere, map limits ---------------------------
+# Rooms, zones and go-to use the same formats as the core integration. Zones
+# and points are robot millimetres and must be integers.
+
+# Row kinds of save_map: the whole set of limits is replaced by one write.
+_NO_GO, _WALL, _NO_MOP = 0, 1, 2
+
+
+async def clean_rooms(command: CommandTrait, segments: list[int], repeat: int) -> None:
+    """Clean these rooms, each `repeat` times."""
+    await command.send(
+        RoborockCommand.APP_SEGMENT_CLEAN, [{"segments": segments, "repeat": repeat}]
+    )
+
+
+async def clean_zones(command: CommandTrait, zones: list[list[int]], repeat: int) -> None:
+    """Clean rectangles given as [x0, y0, x1, y1]."""
+    await command.send(RoborockCommand.APP_ZONED_CLEAN, [[*zone, repeat] for zone in zones])
+
+
+async def go_to(command: CommandTrait, x: int, y: int) -> None:
+    """Drive to a point."""
+    await command.send(RoborockCommand.APP_GOTO_TARGET, [x, y])
+
+
+async def save_limits(
+    command: CommandTrait,
+    no_go: list[list[int]],
+    walls: list[list[int]],
+    no_mop: list[list[int]],
+) -> None:
+    """Replace every no-go zone, invisible wall and no-mop zone."""
+    rows = [
+        *([_NO_GO, *area] for area in no_go),
+        *([_WALL, *wall] for wall in walls),
+        *([_NO_MOP, *area] for area in no_mop),
+    ]
+    await command.send(RoborockCommand.SAVE_MAP, rows)
 
 
 # --- Map backup / restore (MANUAL_BAK_MAP, RECOVER_MULTI_MAP) ----------------

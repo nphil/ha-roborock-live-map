@@ -1,1 +1,4 @@
 pytest-homeassistant
+# The versions Home Assistant stable pins for its Roborock integration.
+python-roborock==7.26.1
+vacuum-map-parser-roborock==0.1.5

@@ -36,7 +36,7 @@ from homeassistant.helpers.device_registry import DeviceInfo
 
 from custom_components.roborock_live_map import schedules as sch
 from custom_components.roborock_live_map import services
-from custom_components.roborock_live_map.runtime import VacuumRuntime
+from custom_components.roborock_live_map.const import DOMAIN
 
 VACUUM = "vacuum.robo"
 MODE_SELECT = "select.robo_cleaning_mode"
@@ -77,6 +77,8 @@ class Robot:
     mop: FakeSelect | None = None
     device: dr.DeviceEntry | None = None
     freezer: object = None
+    #: How many commands had been sent each time the room plan was told to stand back.
+    temporaries: list[int] = field(default_factory=list)
 
     async def record(self, name: str, *args) -> None:
         """Log one command, run its hook, then fail it if asked to."""
@@ -225,7 +227,13 @@ async def clock(hass: HomeAssistant, freezer):
 
 
 async def _manager(hass, robot) -> sch.ScheduleManager:
-    mgr = sch.ScheduleManager(hass, SLUG, robot.device.id)
+    mgr = sch.ScheduleManager(
+        hass,
+        SLUG,
+        robot.device.id,
+        is_active=lambda: False,
+        temporary=lambda: robot.temporaries.append(len(robot.log)),
+    )
     await mgr.async_load()
     mgr.async_start()
     await hass.async_block_till_done()
@@ -494,7 +502,9 @@ async def test_capabilities_fail_when_entity_disabled_or_no_device(hass, clock):
         mgr.async_capabilities()
     await mgr.async_stop()
 
-    orphan = sch.ScheduleManager(hass, "other", None)
+    orphan = sch.ScheduleManager(
+        hass, "other", None, is_active=lambda: False, temporary=lambda: None
+    )
     await orphan.async_load()
     with pytest.raises(sch.ScheduleError) as err:
         orphan.async_capabilities()
@@ -510,7 +520,10 @@ async def wired(hass):
     await hass.config.async_set_time_zone("America/New_York")
     robot = await build_robot(hass)
     mgr = await _manager(hass, robot)
-    hass.data["test_runtimes"] = {VACUUM: VacuumRuntime(mgr)}
+    runtime = types.SimpleNamespace(
+        schedules=mgr, device=robot.device, dock_device=None, remote=None
+    )
+    hass.data[DOMAIN] = {"test": [runtime]}
     services.async_register_schedule_commands(hass)
     yield types.SimpleNamespace(robot=robot, mgr=mgr)
     await mgr.async_stop()
@@ -686,10 +699,9 @@ async def test_run_order_mode_then_power_then_mop_then_start(hass, clock):
         ("vacuum.start",),
     ]
     assert mgr.async_list()[0]["last_result"] == "ok"
-    # The settings stay on the robot afterwards; nothing restores the old ones.
-    assert robot.mode.current_option == "vac_and_mop"
-    assert robot.vacuum.fan_speed == "turbo"
-    assert robot.mop.current_option == "intense"
+    # The room plan was told to stand back before the first command, so these
+    # settings last for this run and are not taken for the user's own.
+    assert robot.temporaries == [0]
     await mgr.async_stop()
 
 
@@ -921,7 +933,7 @@ async def test_mop_intensity_needs_a_usable_mop_select(hass, clock):
         (
             "vacuum.set_fan_speed",
             [("select.cleaning_mode", "vac_and_mop"), ("vacuum.set_fan_speed", "turbo")],
-            "already applied and left in place: cleaning mode vac_and_mop",
+            "already applied for this run: cleaning mode vac_and_mop",
         ),
         (
             "select.mop_intensity",
@@ -930,7 +942,7 @@ async def test_mop_intensity_needs_a_usable_mop_select(hass, clock):
                 ("vacuum.set_fan_speed", "turbo"),
                 ("select.mop_intensity", "intense"),
             ],
-            "already applied and left in place: cleaning mode vac_and_mop, vacuum power turbo",
+            "already applied for this run: cleaning mode vac_and_mop, vacuum power turbo",
         ),
     ],
 )
@@ -1008,7 +1020,7 @@ async def test_schedule_changed_midway_stops_the_remaining_steps(hass, clock, ch
         assert survivor["last_run"] == "2026-10-28T12:30:00+00:00"
         assert survivor["last_result"] == (
             "error: stopped before vacuum power turbo: the schedule was changed; "
-            "already applied and left in place: cleaning mode vac_and_mop; "
+            "already applied for this run: cleaning mode vac_and_mop; "
             "the vacuum was not started"
         )
         assert survivor["settings"] == (

@@ -50,8 +50,9 @@ class RoborockLiveMapDataView(HomeAssistantView):
     async def get(self, request: web.Request, duid: str) -> web.Response:
         """Return the live map payload.
 
-        Pass grid=0 to omit the occupancy grid, which only changes when the map
-        itself is re-scanned. Clients cache it by the hash in grid.hash.
+        Pass grid=0 to omit the occupancy grid and the carpet bitmap, which only
+        change when the map itself is re-scanned. Clients cache them by
+        grid_hash and carpet_hash, which are always sent.
         """
         hass: HomeAssistant = request.app["hass"]
         coordinator = _find(hass, duid)
@@ -71,6 +72,7 @@ class RoborockLiveMapDataView(HomeAssistantView):
                 serialize,
                 map_content.map_data,
                 map_content.raw_api_response,
+                coordinator.properties_api.status,
                 include_grid=include_grid,
             )
         )
@@ -131,7 +133,7 @@ class RoborockLiveMapHistoryView(HomeAssistantView):
     name = "api:roborock_live_map:history"
 
     async def get(self, request: web.Request, duid: str) -> web.Response:
-        """Return {"records": [{begin, end, duration, area_m2, complete, label}]}."""
+        """Return {"records": [{begin, end, duration, area_m2, complete, label, has_map}]}."""
         hass: HomeAssistant = request.app["hass"]
         runtime = _find_runtime(hass, duid)
         if runtime is None:
@@ -148,10 +150,11 @@ class RoborockLiveMapHistoryMapView(HomeAssistantView):
     """Serve one historical record map in the live-map payload shape.
 
     Same JSON contract as the live data view (rooms, path, vacuum_position,
-    charger, image/grid, ...) plus a "record" key. NOTE: the historical map
-    blob comes from get_clean_record_map, which the self-hosted
-    local_roborock_server does not currently answer -- until it does, this
-    endpoint returns 502 with the timeout as the reason.
+    charger, image/grid, ...) plus a "record" key. The map saved when the clean
+    ended is served; "run" is its state at that moment. A record without one
+    (has_map false) is asked from the robot with get_clean_record_map, which the
+    self-hosted local_roborock_server does not answer: that gives 502 with the
+    timeout as the reason.
     """
 
     url = "/api/roborock_live_map/{duid}/history/{begin}"

@@ -21,7 +21,8 @@ from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from . import raw_commands as raw
-from .entity import RoborockLiveMapEntity, RoborockSettingsEntity, run_command
+from .entity import RoborockLiveMapEntity, RoborockSettingsEntity
+from .pending import CARPET_CLEAN_MODE
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -63,20 +64,33 @@ class CarpetModeSelect(RoborockSettingsEntity, SelectEntity):
             runtime.device,
             runtime.settings,
         )
+        self._pending = runtime.pending
+
+    async def async_added_to_hass(self) -> None:
+        """Also follow the choice still waiting for the robot."""
+        await super().async_added_to_hass()
+        self.async_on_remove(self._pending.add_listener(self._handle_settings_update))
 
     @property
     def current_option(self) -> str | None:
         """The current mode name, or None while unknown."""
         return raw.CARPET_CLEAN_MODE_NAMES.get(self._settings.carpet_clean_mode)
 
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """The chosen mode while the robot has not taken it yet."""
+        waiting = self._pending.waiting(CARPET_CLEAN_MODE)
+        if waiting is None:
+            return {}
+        return {"pending": raw.CARPET_CLEAN_MODE_NAMES.get(waiting)}
+
     async def async_select_option(self, option: str) -> None:
-        """Set the carpet-when-mopping mode."""
+        """Set the carpet-when-mopping mode, now or as soon as the robot takes it."""
         if option not in raw.CARPET_CLEAN_MODES:
             raise ServiceValidationError(f"Unknown carpet mode: {option}")
-        code = await run_command(
-            raw.set_carpet_clean_mode(self._command, option), "Carpet mode change"
+        await self._run(
+            self._pending.submit(CARPET_CLEAN_MODE, raw.CARPET_CLEAN_MODES[option])
         )
-        self._settings.apply_carpet_clean_mode(code)
 
 
 class DryingTimeSelect(RoborockSettingsEntity, SelectEntity):
@@ -107,7 +121,7 @@ class DryingTimeSelect(RoborockSettingsEntity, SelectEntity):
         """Set the auto-dry duration."""
         if option not in raw.DRYING_TIMES:
             raise ServiceValidationError(f"Unknown drying time: {option}")
-        await run_command(raw.set_drying_time(self._command, option), "Drying time change")
+        await self._run(raw.set_drying_time(self._command, option))
         self._settings.apply_dryer({"on": {"dry_time": raw.DRYING_TIMES[option]}})
 
 
@@ -159,7 +173,7 @@ class MopWashModeSelect(RoborockLiveMapEntity, SelectEntity):
             mode = WashTowelModes(option)
         except ValueError as err:
             raise ServiceValidationError(f"Unknown mop wash mode: {option}") from err
-        await run_command(self._trait.set_wash_towel_mode(mode), "Mop wash mode change")
+        await self._run(self._trait.set_wash_towel_mode(mode))
         await self._trait.refresh()
 
 
@@ -202,7 +216,7 @@ class MopWashFrequencySelect(RoborockLiveMapEntity, SelectEntity):
         key = raw.WASH_FREQUENCY_KEYS.get(option)
         if key is None:
             raise ServiceValidationError(f"Unknown mop wash frequency: {option}")
-        await run_command(raw.set_wash_frequency(self._command, key), "Mop wash frequency change")
+        await self._run(raw.set_wash_frequency(self._command, key))
         await self._trait.refresh()
 
 

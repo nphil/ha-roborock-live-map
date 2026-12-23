@@ -15,6 +15,8 @@ Guarantees:
   replayed: a restart must not start a cleaning nobody expects. Creating,
   re-enabling or editing the time or days of a schedule likewise never fires
   for a moment that already passed.
+* A schedule that comes due while a clean is being worked on is skipped, also
+  when the robot is in the middle of it washing its mop or emptying the bin.
 * Each occurrence makes exactly one attempt to start the robot. There are no
   retries: after an uncertain failure a repeated command could start an
   unintended clean. The outcome is recorded in ``last_result``.
@@ -28,14 +30,16 @@ Guarantees:
   every entity, option and service it needs is available; only then does it
   set the mode, then the optional vacuum power, then the optional mop
   intensity, and finally start. Any refusal or failure before the start means
-  the robot is not started; the settings applied so far stay (nothing restores
-  them) and the outcome says which ones. The settings stay on the robot after
-  the run.
+  the robot is not started and the outcome says which settings were applied.
+  The settings last for that run only: the room plan is told to stand back
+  before the first one and puts its own back when the run is over (or after two
+  minutes when no run started). A schedule without settings runs with the plan.
 """
 
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta, tzinfo
 import logging
@@ -318,10 +322,24 @@ class _SettingsIncomplete(HomeAssistantError):
 class ScheduleManager:
     """Schedules, persistence and firing for one vacuum."""
 
-    def __init__(self, hass: HomeAssistant, slug: str, device_id: str | None) -> None:
-        """Create an unloaded manager for the vacuum behind ``device_id``."""
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        slug: str,
+        device_id: str | None,
+        *,
+        is_active: Callable[[], bool],
+        temporary: Callable[[], None],
+    ) -> None:
+        """Create an unloaded manager for the vacuum behind ``device_id``.
+
+        ``is_active`` says whether a clean is being worked on right now;
+        ``temporary`` is told that a run is about to change the robot's settings.
+        """
         self._hass = hass
         self._device_id = device_id
+        self._is_active = is_active
+        self._temporary = temporary
         self._store: Store[dict[str, Any]] = Store(
             hass, STORAGE_VERSION, STORAGE_KEY.format(slug=slug), atomic_writes=True
         )
@@ -737,7 +755,7 @@ class ScheduleManager:
     def _progress(applied: list[str]) -> str:
         if not applied:
             return "no earlier setting had been applied"
-        return f"already applied and left in place: {', '.join(applied)}"
+        return f"already applied for this run: {', '.join(applied)}"
 
     async def _async_apply_settings(
         self, item: dict[str, Any], entity_id: str, state: str
@@ -747,12 +765,13 @@ class ScheduleManager:
         Order: mode (resets vacuum power, mop intensity and mop route to its
         presets), then vacuum power, then mop intensity. Preflight failures
         raise before the robot is touched. A failure or an interruption after
-        that raises and names the steps already applied; they are never rolled
-        back.
+        that raises and names the steps already applied; the room plan restores
+        its own settings afterwards.
         """
         if state not in IDLE_STATES:
             return f"skipped: vacuum is {state}; settings not changed"
         steps = self._plan_settings(item)
+        self._temporary()
         applied: list[str] = []
         for label, domain, service, data in steps:
             if (reason := self._interrupted(item, entity_id)) is not None:
@@ -784,6 +803,8 @@ class ScheduleManager:
         state = self._hass.states.get(entity_id)
         if state is None or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
             raise HomeAssistantError(f"{entity_id} is unavailable")
+        if self._is_active():
+            return "skipped: the previous clean is not finished"
         if state.state == "cleaning":
             return "skipped: already cleaning"
         if item["settings"] and (

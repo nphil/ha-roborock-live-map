@@ -1,10 +1,10 @@
 """Sensors: live map revision, room order, room settings, map backup.
 
 The live map sensor stays deliberately tiny (map sequence + pose; paths and
-grids are served over HTTP). Room order and room settings read the slow
-RawSettings store; room names come from the core rooms trait, and the option
-lists for per-room settings come from the status trait's own mappings so they
-always match what this exact robot supports.
+grids are served over HTTP). Room order and map backup read the slow
+RawSettings store; room names come from the core rooms trait. Room settings is
+the room plan (see room_plan), whose option lists come from the status trait's
+own mappings so they always match what this exact robot supports.
 """
 
 from __future__ import annotations
@@ -15,12 +15,13 @@ from typing import Any
 from homeassistant.components.roborock.coordinator import RoborockDataUpdateCoordinator
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, SensorStateClass
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.util import dt as dt_util
 
 from .entity import RoborockLiveMapEntity, RoborockSettingsEntity
+from .pending import ROOM_ORDER
 
 PARALLEL_UPDATES = 0
 
@@ -112,6 +113,12 @@ class RoomOrderSensor(RoborockSettingsEntity, SensorEntity):
             runtime.device,
             runtime.settings,
         )
+        self._pending = runtime.pending
+
+    async def async_added_to_hass(self) -> None:
+        """Also follow the order still waiting for the robot."""
+        await super().async_added_to_hass()
+        self.async_on_remove(self._pending.add_listener(self._handle_settings_update))
 
     @property
     def native_value(self) -> str:
@@ -130,17 +137,25 @@ class RoomOrderSensor(RoborockSettingsEntity, SensorEntity):
     def extra_state_attributes(self) -> dict[str, Any]:
         """The raw order plus every room on the map (id/name), for cards."""
         names = _room_names(self.coordinator)
-        return {
+        attributes: dict[str, Any] = {
             "order": list(self._settings.room_order),
             "rooms": [{"id": segment, "name": name} for segment, name in sorted(names.items())],
         }
+        waiting = self._pending.waiting(ROOM_ORDER)
+        if waiting is not None:
+            attributes["pending_order"] = list(waiting)
+            attributes["pending_names"] = [
+                names.get(segment, f"Room {segment}") for segment in waiting
+            ]
+        return attributes
 
 
-class RoomSettingsSensor(RoborockSettingsEntity, SensorEntity):
-    """How many rooms carry custom fan/water/route/repeat settings."""
+class RoomSettingsSensor(RoborockLiveMapEntity, SensorEntity):
+    """The room plan: how many rooms differ from the house settings."""
 
     _attr_name = "Room settings"
     _attr_icon = "mdi:tune-variant"
+    _unrecorded_attributes = frozenset({"house", "rooms", "options"})
 
     def __init__(self, runtime) -> None:
         """Initialize on the vacuum device."""
@@ -148,56 +163,47 @@ class RoomSettingsSensor(RoborockSettingsEntity, SensorEntity):
             runtime.coordinator,
             f"{runtime.coordinator.duid_slug}_room_settings",
             runtime.device,
-            runtime.settings,
         )
+        self._plan = runtime.plan
+
+    async def async_added_to_hass(self) -> None:
+        """Subscribe to plan changes."""
+        await super().async_added_to_hass()
+        self.async_on_remove(self._plan.add_listener(self._handle_plan_update))
+
+    @callback
+    def async_entity_id_changed(self, old_entity_id: str) -> None:
+        """Opt in to in-place entity_id changes (Home Assistant 2026.11+)."""
+        super().async_entity_id_changed(old_entity_id)
+
+    @callback
+    def _handle_plan_update(self) -> None:
+        self.async_write_ha_state()
+
+    @property
+    def available(self) -> bool:
+        """Available once the plan has been read from the robot."""
+        return super().available and self._plan.house is not None
 
     @property
     def native_value(self) -> int:
-        """Number of rooms with custom settings."""
-        return len(self._settings.room_settings_rows)
+        """Number of rooms with their own settings."""
+        return len(self._plan.rooms())
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        """Per-room settings plus the option lists this robot supports."""
-        status = self.coordinator.properties_api.status
-        fan_names = dict(status.fan_speed_mapping or {})
-        water_names = dict(status.water_mode_mapping or {})
-        route_names = dict(status.mop_route_mapping or {})
-        names = _room_names(self.coordinator)
-
-        rooms: dict[str, Any] = {}
-        for row in self._settings.room_settings_rows:
-            segment = row.get("segment")
-            if segment is None:
-                continue
-            remembered = self._settings.remembered.get(segment, {})
-            rooms[str(segment)] = {
-                "name": names.get(segment, f"Room {segment}"),
-                "fan_speed": fan_names.get(row.get("fan_power"), row.get("fan_power")),
-                "water": water_names.get(row.get("water_box_mode"), row.get("water_box_mode")),
-                "route": route_names.get(row.get("mop_mode"), row.get("mop_mode")),
-                # Kevin's firmware accepts repeat but never echoes it back;
-                # show what we last wrote (default 1 after a restart).
-                "repeat": remembered.get("repeat", 1),
-            }
-        return {
-            "rooms": rooms,
-            "options": {
-                "fan_speed": _choices(fan_names),
-                "water": _choices(water_names),
-                "route": _choices(route_names),
-                "repeat": [1, 2, 3],
-            },
+        """The house settings, per-room exceptions and every value on offer."""
+        if self._plan.house is None:
+            return {}
+        attributes: dict[str, Any] = {
+            "house": dict(self._plan.house),
+            "rooms": self._plan.rooms(),
+            "active": self._plan.active,
+            "options": self._plan.options(),
         }
-
-
-def _choices(mapping: dict[int, str]) -> list[str]:
-    """Option names in the robot's own code order (weakest to strongest).
-
-    "custom" is dropped: it means "use per-room settings", which is meaningless
-    as a setting FOR one room.
-    """
-    return [name for _code, name in sorted(mapping.items()) if name != "custom"]
+        if lost := self._plan.lost_rooms():
+            attributes["lost_rooms"] = lost
+        return attributes
 
 
 class MapBackupSensor(RoborockSettingsEntity, SensorEntity):

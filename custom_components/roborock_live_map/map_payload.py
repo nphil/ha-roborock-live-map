@@ -17,11 +17,16 @@ Cell encoding (RoborockImageParser): 0x00 outside, 0x01 wall, 0xFF inside,
 7, the room segment id is cell >> 3.
 
 Map coordinates are millimetres; one grid pixel is 50 mm.
+
+Carpet comes from the parser's carpet_map, whose indexes are cell indexes of
+the same IMAGE block; it is sent as a bitmap in grid order (cell i is bit i & 7
+of byte i >> 3).
 """
 
 from __future__ import annotations
 
 import base64
+from collections import OrderedDict
 import gzip
 import hashlib
 import logging
@@ -33,9 +38,19 @@ from vacuum_map_parser_roborock.map_data_parser import (
     RoborockMapDataParser,
 )
 
+from .run_state import run_active, run_unfinished
+
 _LOGGER = logging.getLogger(__name__)
 
 MM_PER_PIXEL = 50
+
+# id(blob) -> (blob, grid, carpet, carpet hash): every card asks every few
+# seconds, the blob only changes when the map is re-read. Holding the blob keeps
+# its id from being reused.
+_LAYERS: OrderedDict[int, tuple[bytes, dict[str, Any] | None, str | None, str | None]] = (
+    OrderedDict()
+)
+_LAYERS_KEPT = 4
 
 
 def _u8(data: bytes, addr: int) -> int:
@@ -101,6 +116,48 @@ def extract_grid(raw_api_response: bytes | None) -> dict[str, Any] | None:
     return None
 
 
+def _pack_bits(cells: set[int], count: int) -> bytes:
+    """A bitmap of `count` bits with the given cell indexes set."""
+    packed = bytearray((count + 7) // 8)
+    for index in cells:
+        if 0 <= index < count:
+            packed[index >> 3] |= 1 << (index & 7)
+    return bytes(packed)
+
+
+def _layers(
+    raw_api_response: bytes | None, carpet_map: set[int] | None
+) -> tuple[dict[str, Any] | None, str | None, str | None]:
+    """Grid, carpet bitmap and carpet hash of one map blob, computed once."""
+    if raw_api_response is None:
+        return None, None, None
+    cached = _LAYERS.get(id(raw_api_response))
+    if cached is not None and cached[0] is raw_api_response:
+        return cached[1:]
+    grid = extract_grid(raw_api_response)
+    carpet = carpet_hash = None
+    if grid is not None and carpet_map:
+        packed = _pack_bits(carpet_map, grid["width"] * grid["height"])
+        carpet = base64.b64encode(packed).decode("ascii")
+        carpet_hash = hashlib.sha1(packed).hexdigest()[:16]
+    _LAYERS[id(raw_api_response)] = (raw_api_response, grid, carpet, carpet_hash)
+    while len(_LAYERS) > _LAYERS_KEPT:
+        _LAYERS.popitem(last=False)
+    return grid, carpet, carpet_hash
+
+
+def _run(status: Any) -> dict[str, Any]:
+    """Progress of the clean, for the card."""
+    return {
+        "active": run_active(status),
+        "unfinished": run_unfinished(status),
+        "state": status.state_name,
+        "clean_percent": status.clean_percent,
+        "clean_area_m2": status.square_meter_clean_area,
+        "clean_time_s": status.clean_time,
+    }
+
+
 def _point(point: Point | None) -> dict[str, float] | None:
     if point is None:
         return None
@@ -146,10 +203,15 @@ def _areas(areas: list[Any] | None) -> list[list[float]] | None:
 def serialize(
     map_data: MapData,
     raw_api_response: bytes | None,
+    status: Any | None,
     *,
     include_grid: bool = True,
 ) -> dict[str, Any]:
-    """Build the JSON payload the 3D card consumes."""
+    """Build the JSON payload the 3D card consumes.
+
+    `status` is the live status trait, or None for a map that is not the live one.
+    `include_grid` adds the bulky layers; their hashes are always there.
+    """
     payload: dict[str, Any] = {
         "map_name": map_data.map_name,
         "sequence": map_data.additional_parameters.get("map_sequence"),
@@ -167,6 +229,7 @@ def serialize(
         + _obstacles(map_data.ignored_obstacles_with_photo, True),
         "no_go_areas": _areas(map_data.no_go_areas),
         "no_mopping_areas": _areas(map_data.no_mopping_areas),
+        "no_carpet_areas": _areas(map_data.no_carpet_areas),
         "cleaned_rooms": sorted(map_data.cleaned_rooms) if map_data.cleaned_rooms else None,
     }
 
@@ -198,7 +261,12 @@ def serialize(
         }
         payload["calibration_points"] = map_data.calibration()
 
+    grid, carpet, carpet_hash = _layers(raw_api_response, map_data.carpet_map)
+    payload["grid_hash"] = grid["hash"] if grid is not None else None
+    payload["carpet_hash"] = carpet_hash
+    payload["run"] = _run(status) if status is not None else None
     if include_grid:
-        payload["grid"] = extract_grid(raw_api_response)
+        payload["grid"] = grid
+        payload["carpet"] = carpet
 
     return payload

@@ -27,4 +27,8 @@ jobs:
           prerelease=""
           if [ "${{ matrix.channel }}" = "beta" ]; then prerelease="--prerelease=allow"; fi
           uv pip install $prerelease "pytest-homeassistant[bluetooth]" -r manifest-requirements.txt
+          # The tests import the core Roborock integration, so install what this
+          # Home Assistant version pins for it.
+          uv run --no-project python -c "import json,pathlib,homeassistant; print(*json.loads((pathlib.Path(homeassistant.__file__).parent/'components/roborock/manifest.json').read_text())['requirements'], sep='\n')" > roborock-requirements.txt
+          uv pip install $prerelease -r roborock-requirements.txt
       - run: uv run --no-project pytest

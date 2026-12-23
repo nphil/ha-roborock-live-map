@@ -2,9 +2,99 @@ refresh_map:
   name: Refresh map
   description: Re-read the map from every Roborock now, for example right after editing no-go zones or invisible walls.
 
+set_house_settings:
+  name: Set house settings
+  description: Change how every room is cleaned, except where a room has its own settings. Give at least one value; names are those listed by the room settings sensor.
+  fields:
+    entity_id:
+      name: Vacuum
+      required: true
+      selector:
+        entity:
+          domain: vacuum
+    mode:
+      name: Cleaning mode
+      description: Vacuum, vacuum and mop, or mop, e.g. vac_and_mop.
+      selector:
+        text:
+    fan_speed:
+      name: Suction
+      description: For example balanced or turbo.
+      selector:
+        text:
+    water:
+      name: Water
+      description: For example standard or intense.
+      selector:
+        text:
+    route:
+      name: Mop route
+      description: For example standard or deep.
+      selector:
+        text:
+
+set_room:
+  name: Set one room
+  description: Replace one room's own settings. Values left out follow the house; with none, the room is back to the house settings.
+  fields:
+    entity_id:
+      name: Vacuum
+      required: true
+      selector:
+        entity:
+          domain: vacuum
+    segment:
+      name: Room id
+      required: true
+      selector:
+        number:
+          min: 1
+          max: 99
+          mode: box
+    fan_speed:
+      name: Suction
+      description: Or off to only mop this room.
+      selector:
+        text:
+    water:
+      name: Water
+      description: Or off to only vacuum this room.
+      selector:
+        text:
+    route:
+      name: Mop route
+      description: How closely the mop passes.
+      selector:
+        text:
+    repeat:
+      name: Repeat
+      description: How many times. Default 1.
+      selector:
+        number:
+          min: 1
+          max: 3
+          mode: box
+
+set_room_settings:
+  name: Set per-room settings
+  description: Replace every room's own settings. An empty list clears them all.
+  fields:
+    entity_id:
+      name: Vacuum
+      required: true
+      selector:
+        entity:
+          domain: vacuum
+    rooms:
+      name: Rooms
+      description: List of {{segment, fan_speed, water, route, repeat}}; everything but segment is optional and follows the house when left out.
+      required: true
+      selector:
+        object:
+
 set_room_order:
   name: Set room order
-  description: Choose the order rooms are cleaned in. An empty list lets the robot decide.
+  description: Choose the order rooms are cleaned in. An empty list lets the robot decide. While a clean is running the order is kept and applied afterwards; the response says applied or pending.
   fields:
     entity_id:
       name: Vacuum
@@ -19,9 +109,9 @@ set_room_order:
       selector:
         object:
 
-set_room_settings:
-  name: Set per-room settings
-  description: Replace every room's own suction, water, mop route and repeat count. An empty list clears them. Takes effect when the cleaning mode is Custom.
+start:
+  name: Start or resume
+  description: Carry on with an unfinished clean, or start a new one. The response says started or resumed.
   fields:
     entity_id:
       name: Vacuum
@@ -29,9 +119,111 @@ set_room_settings:
       selector:
         entity:
           domain: vacuum
-    rooms:
+
+clean_rooms:
+  name: Clean rooms
+  description: Clean the chosen rooms with the current settings.
+  fields:
+    entity_id:
+      name: Vacuum
+      required: true
+      selector:
+        entity:
+          domain: vacuum
+    segments:
       name: Rooms
-      description: "List of {segment, fan_speed, water, route, repeat}; names as in the vacuum's own options."
+      description: Room (segment) ids, e.g. [23, 20].
+      required: true
+      selector:
+        object:
+    repeat:
+      name: Repeat
+      description: How many times. Default 1.
+      selector:
+        number:
+          min: 1
+          max: 3
+          mode: box
+
+clean_zones:
+  name: Clean zones
+  description: Clean up to 5 rectangles.
+  fields:
+    entity_id:
+      name: Vacuum
+      required: true
+      selector:
+        entity:
+          domain: vacuum
+    zones:
+      name: Zones
+      description: List of [x0, y0, x1, y1] in robot millimetres.
+      required: true
+      selector:
+        object:
+    repeat:
+      name: Repeat
+      description: How many times. Default 1.
+      selector:
+        number:
+          min: 1
+          max: 3
+          mode: box
+
+go_to:
+  name: Go to a point
+  description: Send the robot to a place on the map.
+  fields:
+    entity_id:
+      name: Vacuum
+      required: true
+      selector:
+        entity:
+          domain: vacuum
+    x:
+      name: X
+      description: Robot millimetres.
+      required: true
+      selector:
+        number:
+          min: 0
+          max: 60000
+          mode: box
+    y:
+      name: Y
+      description: Robot millimetres.
+      required: true
+      selector:
+        number:
+          min: 0
+          max: 60000
+          mode: box
+
+save_limits:
+  name: Save no-go zones and walls
+  description: Replace every no-go zone, invisible wall and no-mop zone at once. An empty list removes that kind. At most 68 corner points in total.
+  fields:
+    entity_id:
+      name: Vacuum
+      required: true
+      selector:
+        entity:
+          domain: vacuum
+    no_go:
+      name: No-go zones
+      description: List of [x0, y0, x1, y1, x2, y2, x3, y3] corners in robot millimetres.
+      required: true
+      selector:
+        object:
+    walls:
+      name: Invisible walls
+      description: List of [x0, y0, x1, y1] in robot millimetres.
+      required: true
+      selector:
+        object:
+    no_mop:
+      name: No-mop zones
+      description: List of [x0, y0, x1, y1, x2, y2, x3, y3] corners in robot millimetres.
       required: true
       selector:
         object:

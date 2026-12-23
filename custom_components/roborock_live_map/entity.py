@@ -10,15 +10,24 @@ leaving device_info unset links to the real device instead.
 from __future__ import annotations
 
 from collections.abc import Awaitable
+import logging
 from typing import Any, TypeVar
 
-from roborock.exceptions import RoborockException
+from roborock.exceptions import (
+    RoborockConnectionException,
+    RoborockException,
+    RoborockInvalidStatus,
+    RoborockTimeout,
+)
+from roborock.mqtt.session import MqttSessionException
 
 from homeassistant.components.roborock.coordinator import RoborockDataUpdateCoordinator
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
+
+_LOGGER = logging.getLogger(__name__)
 
 _T = TypeVar("_T")
 
@@ -95,6 +104,13 @@ class RoborockLiveMapEntity(CoordinatorEntity[RoborockDataUpdateCoordinator]):
         self._attr_unique_id = unique_id
         self.device_entry = device
 
+    async def _run(self, action: Awaitable[_T]) -> _T:
+        """Send a command for this entity; errors name the vacuum, not the dock."""
+        vacuum = roborock_device(
+            self.hass, self.coordinator, self.coordinator.config_entry.entry_id
+        )
+        return await run_command(action, robot_name(vacuum))
+
     @property
     def _command(self):
         """The raw V1 command trait for this vacuum."""
@@ -113,12 +129,46 @@ class RoborockLiveMapEntity(CoordinatorEntity[RoborockDataUpdateCoordinator]):
         return content.map_data
 
 
-async def run_command(action: Awaitable[_T], description: str) -> _T:
+def robot_name(device: dr.DeviceEntry | None) -> str:
+    """What the user calls this vacuum."""
+    if device is None:
+        return "The vacuum"
+    return device.name_by_user or device.name or "The vacuum"
+
+
+def is_unreachable(err: RoborockException) -> bool:
+    """Whether the robot never answered, as opposed to saying no."""
+    return (
+        isinstance(err, (RoborockTimeout, RoborockConnectionException, MqttSessionException))
+        or isinstance(err.__cause__, TimeoutError)
+        or "No available connection" in str(err)
+    )
+
+
+def _robot_message(err: RoborockException) -> str:
+    """The robot's own words for a refusal (V1 errors carry a code and a message)."""
+    detail = err.args[0] if err.args else None
+    if isinstance(detail, dict) and detail.get("message"):
+        return str(detail["message"])
+    return str(err)
+
+
+async def run_command(action: Awaitable[_T], name: str) -> _T:
     """Await a robot command, turning protocol failures into a readable error."""
     try:
         return await action
     except RoborockException as err:
-        raise HomeAssistantError(f"{description} failed: {err}") from err
+        _LOGGER.debug("Command to %s failed: %r", name, err)
+        if isinstance(err, RoborockInvalidStatus):
+            message = f"{name} can't do that while cleaning."
+        elif is_unreachable(err):
+            message = (
+                f"{name} didn't answer. Nothing was changed as far as we know; "
+                "try again in a moment."
+            )
+        else:
+            message = f"{name} refused: {_robot_message(err)}"
+        raise HomeAssistantError(message) from err
 
 
 class RoborockSettingsEntity(RoborockLiveMapEntity):

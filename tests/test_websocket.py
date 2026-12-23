@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 from pytest_homeassistant.common import MockConfigEntry
 
@@ -9,7 +11,7 @@ from homeassistant.helpers import device_registry as dr, entity_registry as er
 
 from custom_components.roborock_live_map import schedules as sch
 from custom_components.roborock_live_map import services
-from custom_components.roborock_live_map.runtime import VacuumRuntime
+from custom_components.roborock_live_map.const import DOMAIN
 
 VACUUM = "vacuum.robo"
 
@@ -36,10 +38,13 @@ async def manager(hass):
     er.async_get(hass).async_get_or_create(
         "vacuum", "roborock", "duid1", suggested_object_id="robo", device_id=device.id
     )
-    mgr = sch.ScheduleManager(hass, "duid1", device.id)
+    mgr = sch.ScheduleManager(
+        hass, "duid1", device.id, is_active=lambda: False, temporary=lambda: None
+    )
     await mgr.async_load()
     mgr.async_start()
-    hass.data["test_runtimes"] = {VACUUM: VacuumRuntime(mgr)}
+    runtime = SimpleNamespace(schedules=mgr, device=device, dock_device=None, remote=None)
+    hass.data[DOMAIN] = {"test": [runtime]}
     services.async_register_schedule_commands(hass)
     yield mgr
     await mgr.async_stop()

@@ -1,14 +1,18 @@
 """Roborock Live Map integration.
 
-Piggybacks on the core Roborock integration's coordinators, so the vacuum is
-polled exactly once. It adds no fast polling of its own: one slow background
-store re-reads the raw (trait-unwrapped) settings every few minutes, entities
-update optimistically after every write, and its entities attach to the core
-integration's existing vacuum/dock devices rather than creating their own.
+Piggybacks on the core Roborock integration's coordinators, and its entities
+attach to the core integration's existing vacuum/dock devices rather than
+creating their own. While a clean is running it reads status and map every few
+seconds (see fast_map); at rest it only re-reads the raw (trait-unwrapped)
+settings every few minutes. On top of that it keeps the room plan (house
+settings and per-room exceptions) on the robot, holds settings the robot refuses
+while cleaning until it takes them, runs schedules and keeps the clean history
+maps.
 """
 
 from __future__ import annotations
 
+from functools import partial
 import logging
 from pathlib import Path
 
@@ -21,12 +25,16 @@ from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.loader import async_get_integration
 
 from .const import DOMAIN
-from .entity import roborock_device, roborock_dock_device
+from .entity import robot_name, roborock_device, roborock_dock_device
 from .fast_map import FastMapRefresher
+from .helpers import VacuumStore
 from .history import CleanHistory
+from .pending import PendingSettings
 from .remote import RemoteSession
-from .schedules import ScheduleManager
+from .room_plan import RoomPlan
+from .run_state import run_active
 from .runtime import VacuumRuntime
+from .schedules import ScheduleManager
 from .services import (
     async_register_remote_command,
     async_register_schedule_commands,
@@ -56,6 +64,47 @@ PLATFORMS = [
 ]
 
 
+def _vacuum_name(hass: HomeAssistant, coordinator, roborock_entry_id: str) -> str:
+    return robot_name(roborock_device(hass, coordinator, roborock_entry_id))
+
+
+async def _async_build_runtime(
+    hass: HomeAssistant, coordinator, roborock_entry_id: str
+) -> VacuumRuntime:
+    """Everything for one vacuum, with what was stored read back; nothing started."""
+    device = roborock_device(hass, coordinator, roborock_entry_id)
+    slug = coordinator.duid_slug
+    name = partial(_vacuum_name, hass, coordinator, roborock_entry_id)
+    store = VacuumStore(hass, slug)
+    await store.async_load()
+    fast_map = FastMapRefresher(hass, coordinator)
+    settings = RawSettings(hass, coordinator)
+    history = CleanHistory(hass, coordinator, fast_map)
+    await history.async_load()
+    plan = RoomPlan(hass, coordinator, store, fast_map, name)
+    schedules = ScheduleManager(
+        hass,
+        slug,
+        device.id if device is not None else None,
+        is_active=partial(run_active, coordinator.properties_api.status),
+        temporary=plan.temporary,
+    )
+    await schedules.async_load()
+    return VacuumRuntime(
+        coordinator=coordinator,
+        device=device,
+        dock_device=roborock_dock_device(hass, coordinator, roborock_entry_id),
+        name=name,
+        fast_map=fast_map,
+        settings=settings,
+        pending=PendingSettings(hass, coordinator, settings, store, fast_map, name),
+        plan=plan,
+        history=history,
+        remote=RemoteSession(coordinator),
+        schedules=schedules,
+    )
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Roborock Live Map from a config entry."""
     runtimes: list[VacuumRuntime] = []
@@ -64,22 +113,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if roborock_entry.state != ConfigEntryState.LOADED:
             continue
         for coordinator in roborock_entry.runtime_data.v1:
-            device = roborock_device(hass, coordinator, roborock_entry.entry_id)
-            schedules = ScheduleManager(
-                hass, coordinator.duid_slug, device.id if device is not None else None
-            )
-            await schedules.async_load()
             runtimes.append(
-                VacuumRuntime(
-                    coordinator=coordinator,
-                    device=device,
-                    dock_device=roborock_dock_device(hass, coordinator, roborock_entry.entry_id),
-                    fast_map=FastMapRefresher(hass, coordinator),
-                    settings=RawSettings(hass, coordinator),
-                    history=CleanHistory(hass, coordinator),
-                    remote=RemoteSession(coordinator),
-                    schedules=schedules,
-                )
+                await _async_build_runtime(hass, coordinator, roborock_entry.entry_id)
             )
 
     if not runtimes:
@@ -92,6 +127,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         slug = runtime.coordinator.duid_slug
         entry.async_on_unload(runtime.fast_map.async_start())
         entry.async_on_unload(runtime.settings.async_start())
+        entry.async_on_unload(runtime.pending.async_start())
+        entry.async_on_unload(runtime.plan.async_start())
+        entry.async_on_unload(runtime.history.async_start())
         # First fetches run as background tasks (Home Assistant waits for ordinary
         # tasks before it finishes starting, and these are up to 26 reads from the
         # vacuum, 10 s each when it does not answer): entities start unavailable
@@ -101,6 +139,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         )
         entry.async_create_background_task(
             hass, runtime.history.async_refresh(force=True), f"{DOMAIN}_history_{slug}"
+        )
+        entry.async_create_background_task(
+            hass, runtime.plan.async_sync(), f"{DOMAIN}_plan_{slug}"
         )
 
     entry.async_on_unload(async_setup_services(hass))

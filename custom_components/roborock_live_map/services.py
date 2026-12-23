@@ -3,7 +3,8 @@
 Services take the vacuum's entity_id (it belongs to the core Roborock
 integration; we resolve it to our runtime through the entity registry's
 device link). Every map-affecting service re-reads the map afterwards so
-cards show what the robot actually stored.
+cards show what the robot actually stored, and every command that changes what
+the robot is doing is followed by a status read.
 
 The WebSocket command roborock_live_map/remote drives RemoteSession and
 always answers with the documented {"ok": bool, "latency_ms": float} shape
@@ -14,22 +15,33 @@ like an unknown entity.
 from __future__ import annotations
 
 import asyncio
-import logging
+from collections.abc import Awaitable
 from functools import partial
+import logging
 from typing import Any
 
+from roborock.roborock_typing import RoborockCommand
 import voluptuous as vol
 
 from homeassistant.components import websocket_api
-from homeassistant.core import HomeAssistant, ServiceCall, callback
+from homeassistant.core import (
+    HomeAssistant,
+    ServiceCall,
+    ServiceResponse,
+    SupportsResponse,
+    callback,
+)
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import config_validation as cv
 
 from . import raw_commands as raw
 from .const import DOMAIN
 from .entity import run_command
-from .schedules import ScheduleError, validate_schedule_input
+from .pending import ROOM_ORDER
+from .room_plan import HOUSE_KEYS, ROOM_KEYS
+from .run_state import resume_command
 from .runtime import VacuumRuntime, all_runtimes, runtime_for_entity
+from .schedules import ScheduleError, validate_schedule_input
 
 
 _AFTER_EDIT_TIMEOUT = 15  # seconds per re-read after a split/merge
@@ -45,49 +57,93 @@ def _runtime_for_call(hass: HomeAssistant, call: ServiceCall) -> VacuumRuntime:
     return runtime
 
 
-def _code_by_name(mapping: dict[int, str], name: str, kind: str) -> int:
-    """Invert a {code: name} mapping, with a helpful error on unknown names."""
-    for code, value in mapping.items():
-        if value == name:
-            return code
-    valid = ", ".join(sorted(set(mapping.values())))
-    raise ServiceValidationError(f"Unknown {kind} {name!r}; expected one of: {valid}")
+async def _after_command(runtime: VacuumRuntime) -> None:
+    """Show what a command changed without waiting for the next poll."""
+    await runtime.fast_map.async_refresh_status()
 
 
-async def _set_room_order(hass: HomeAssistant, call: ServiceCall) -> None:
+async def _send(runtime: VacuumRuntime, action: Awaitable[Any]) -> None:
+    """Send one state-changing command and re-read the status."""
+    await run_command(action, runtime.name())
+    await _after_command(runtime)
+
+
+async def _set_house_settings(hass: HomeAssistant, call: ServiceCall) -> None:
     runtime = _runtime_for_call(hass, call)
-    rooms = [int(segment) for segment in call.data["rooms"]]
-    await run_command(raw.set_room_order(runtime.coordinator.properties_api.command, rooms), "Set room order")
-    runtime.settings.apply_room_order(rooms)
-    await runtime.fast_map.async_refresh()
+    changes = {key: call.data[key] for key in HOUSE_KEYS if key in call.data}
+    await run_command(runtime.plan.async_set_house(changes), runtime.name())
+
+
+async def _set_room(hass: HomeAssistant, call: ServiceCall) -> None:
+    runtime = _runtime_for_call(hass, call)
+    values = {key: call.data[key] for key in ROOM_KEYS if key in call.data}
+    await run_command(
+        runtime.plan.async_set_room(call.data["segment"], values), runtime.name()
+    )
 
 
 async def _set_room_settings(hass: HomeAssistant, call: ServiceCall) -> None:
     runtime = _runtime_for_call(hass, call)
-    status = runtime.coordinator.properties_api.status
-    rows: list[dict[str, Any]] = []
-    for room in call.data["rooms"]:
-        rows.append(
-            {
-                "segment": int(room["segment"]),
-                "fan_power": _code_by_name(
-                    dict(status.fan_speed_mapping or {}), room["fan_speed"], "fan speed"
-                ),
-                "water_box_mode": _code_by_name(
-                    dict(status.water_mode_mapping or {}), room["water"], "water level"
-                ),
-                "mop_mode": _code_by_name(
-                    dict(status.mop_route_mapping or {}), room["route"], "mop route"
-                ),
-                "repeat": int(room.get("repeat", 1)),
-            }
-        )
-    await run_command(
-        raw.set_room_settings_raw(runtime.coordinator.properties_api.command, rows),
-        "Set room settings",
+    await run_command(runtime.plan.async_set_rooms(call.data["rooms"]), runtime.name())
+
+
+async def _set_room_order(hass: HomeAssistant, call: ServiceCall) -> ServiceResponse:
+    runtime = _runtime_for_call(hass, call)
+    result = await run_command(
+        runtime.pending.submit(ROOM_ORDER, call.data["rooms"]), runtime.name()
     )
-    runtime.settings.apply_room_settings(rows)
-    await runtime.fast_map.async_refresh()
+    if result == "applied":
+        try:
+            await runtime.fast_map.async_refresh()
+        except Exception as err:  # noqa: BLE001 - the order itself is set
+            _LOGGER.debug("Map refresh after room order failed: %s", err)
+    return {"result": result}
+
+
+async def _start(hass: HomeAssistant, call: ServiceCall) -> ServiceResponse:
+    """Carry on with an unfinished clean, or start one."""
+    runtime = _runtime_for_call(hass, call)
+    properties = runtime.coordinator.properties_api
+    await run_command(properties.status.refresh(), runtime.name())
+    resume = resume_command(properties.status.in_cleaning)
+    await _send(runtime, properties.command.send(resume or RoborockCommand.APP_START))
+    return {"result": "resumed" if resume else "started"}
+
+
+async def _clean_rooms(hass: HomeAssistant, call: ServiceCall) -> None:
+    runtime = _runtime_for_call(hass, call)
+    command = runtime.coordinator.properties_api.command
+    await _send(runtime, raw.clean_rooms(command, call.data["segments"], call.data["repeat"]))
+
+
+async def _clean_zones(hass: HomeAssistant, call: ServiceCall) -> None:
+    runtime = _runtime_for_call(hass, call)
+    command = runtime.coordinator.properties_api.command
+    await _send(runtime, raw.clean_zones(command, call.data["zones"], call.data["repeat"]))
+
+
+async def _go_to(hass: HomeAssistant, call: ServiceCall) -> None:
+    runtime = _runtime_for_call(hass, call)
+    command = runtime.coordinator.properties_api.command
+    await _send(runtime, raw.go_to(command, call.data["x"], call.data["y"]))
+
+
+async def _save_limits(hass: HomeAssistant, call: ServiceCall) -> None:
+    runtime = _runtime_for_call(hass, call)
+    data = call.data
+    await run_command(
+        raw.save_limits(
+            runtime.coordinator.properties_api.command,
+            data["no_go"],
+            data["walls"],
+            data["no_mop"],
+        ),
+        runtime.name(),
+    )
+    try:
+        await runtime.fast_map.async_refresh()
+    except Exception as err:  # noqa: BLE001 - the limits are saved
+        _LOGGER.debug("Map refresh after saving limits failed: %s", err)
 
 
 async def _split_room(hass: HomeAssistant, call: ServiceCall) -> None:
@@ -102,7 +158,7 @@ async def _split_room(hass: HomeAssistant, call: ServiceCall) -> None:
             round(data["x1"]),
             round(data["y1"]),
         ),
-        "Split room",
+        runtime.name(),
     )
     await _after_map_edit(runtime)
 
@@ -114,7 +170,7 @@ async def _merge_rooms(hass: HomeAssistant, call: ServiceCall) -> None:
         raise ServiceValidationError("merge_rooms needs exactly two segments")
     await run_command(
         raw.merge_rooms(runtime.coordinator.properties_api.command, segments[0], segments[1]),
-        "Merge rooms",
+        runtime.name(),
     )
     await _after_map_edit(runtime)
 
@@ -139,43 +195,99 @@ async def _after_map_edit(runtime: VacuumRuntime) -> None:
     await runtime.coordinator.async_request_refresh()
 
 
-_ROOMS_SERVICE_FIELDS = {
+_ENTITY_FIELD = {
     vol.Required("entity_id"): cv.entity_id,
 }
 
-SET_ROOM_ORDER_SCHEMA = vol.Schema(
-    {
-        **_ROOMS_SERVICE_FIELDS,
-        vol.Required("rooms"): vol.All(cv.ensure_list, [vol.Coerce(int)]),
-    }
+_REPEAT = vol.All(vol.Coerce(int), vol.Range(min=1, max=3))
+_SEGMENT = vol.Coerce(int)
+# Robot coordinates are integer millimetres.
+_MILLIMETRES = vol.All(vol.Coerce(float), round)
+
+
+def _rows(length: int) -> vol.All:
+    """A list of coordinate lists of one length."""
+    return vol.All(cv.ensure_list, [vol.All([_MILLIMETRES], vol.Length(min=length, max=length))])
+
+
+# One room's exceptions; a value that is absent or null follows the house.
+_ROOM_FIELDS = {
+    vol.Required("segment"): _SEGMENT,
+    **{vol.Optional(key): vol.Any(None, cv.string) for key in ("fan_speed", "water", "route")},
+    vol.Optional("repeat"): vol.Any(None, _REPEAT),
+}
+
+SET_HOUSE_SETTINGS_SCHEMA = vol.All(
+    vol.Schema({**_ENTITY_FIELD, **{vol.Optional(key): cv.string for key in HOUSE_KEYS}}),
+    cv.has_at_least_one_key(*HOUSE_KEYS),
 )
+
+SET_ROOM_SCHEMA = vol.Schema({**_ENTITY_FIELD, **_ROOM_FIELDS})
 
 SET_ROOM_SETTINGS_SCHEMA = vol.Schema(
     {
-        **_ROOMS_SERVICE_FIELDS,
-        vol.Required("rooms"): vol.All(
-            cv.ensure_list,
-            [
-                vol.Schema(
-                    {
-                        vol.Required("segment"): vol.Coerce(int),
-                        vol.Required("fan_speed"): cv.string,
-                        vol.Required("water"): cv.string,
-                        vol.Required("route"): cv.string,
-                        vol.Optional("repeat", default=1): vol.All(
-                            vol.Coerce(int), vol.Range(min=1, max=3)
-                        ),
-                    }
-                )
-            ],
-        ),
+        **_ENTITY_FIELD,
+        vol.Required("rooms"): vol.All(cv.ensure_list, [vol.Schema(_ROOM_FIELDS)]),
     }
+)
+
+SET_ROOM_ORDER_SCHEMA = vol.Schema(
+    {
+        **_ENTITY_FIELD,
+        vol.Required("rooms"): vol.All(cv.ensure_list, [_SEGMENT]),
+    }
+)
+
+START_SCHEMA = vol.Schema(_ENTITY_FIELD)
+
+CLEAN_ROOMS_SCHEMA = vol.Schema(
+    {
+        **_ENTITY_FIELD,
+        vol.Required("segments"): vol.All(cv.ensure_list, [_SEGMENT], vol.Length(min=1)),
+        vol.Optional("repeat", default=1): _REPEAT,
+    }
+)
+
+CLEAN_ZONES_SCHEMA = vol.Schema(
+    {
+        **_ENTITY_FIELD,
+        vol.Required("zones"): vol.All(_rows(4), vol.Length(min=1, max=5)),
+        vol.Optional("repeat", default=1): _REPEAT,
+    }
+)
+
+GO_TO_SCHEMA = vol.Schema(
+    {**_ENTITY_FIELD, vol.Required("x"): _MILLIMETRES, vol.Required("y"): _MILLIMETRES}
+)
+
+_MAX_LIMIT_POINTS = 68
+
+
+def _limit_points(data: dict[str, Any]) -> dict[str, Any]:
+    points = 4 * (len(data["no_go"]) + len(data["no_mop"])) + 2 * len(data["walls"])
+    if points > _MAX_LIMIT_POINTS:
+        raise vol.Invalid(
+            f"too many limits: {points} corner points, the robot takes {_MAX_LIMIT_POINTS}"
+        )
+    return data
+
+
+SAVE_LIMITS_SCHEMA = vol.All(
+    vol.Schema(
+        {
+            **_ENTITY_FIELD,
+            vol.Required("no_go"): _rows(8),
+            vol.Required("walls"): _rows(4),
+            vol.Required("no_mop"): _rows(8),
+        }
+    ),
+    _limit_points,
 )
 
 SPLIT_ROOM_SCHEMA = vol.Schema(
     {
-        **_ROOMS_SERVICE_FIELDS,
-        vol.Required("segment"): vol.Coerce(int),
+        **_ENTITY_FIELD,
+        vol.Required("segment"): _SEGMENT,
         vol.Required("x0"): vol.Coerce(float),
         vol.Required("y0"): vol.Coerce(float),
         vol.Required("x1"): vol.Coerce(float),
@@ -185,16 +297,24 @@ SPLIT_ROOM_SCHEMA = vol.Schema(
 
 MERGE_ROOMS_SCHEMA = vol.Schema(
     {
-        **_ROOMS_SERVICE_FIELDS,
-        vol.Required("segments"): vol.All(cv.ensure_list, [vol.Coerce(int)]),
+        **_ENTITY_FIELD,
+        vol.Required("segments"): vol.All(cv.ensure_list, [_SEGMENT]),
     }
 )
 
+# name -> (schema, handler, whether it can answer)
 _SERVICES = {
-    "set_room_order": (SET_ROOM_ORDER_SCHEMA, _set_room_order),
-    "set_room_settings": (SET_ROOM_SETTINGS_SCHEMA, _set_room_settings),
-    "split_room": (SPLIT_ROOM_SCHEMA, _split_room),
-    "merge_rooms": (MERGE_ROOMS_SCHEMA, _merge_rooms),
+    "set_house_settings": (SET_HOUSE_SETTINGS_SCHEMA, _set_house_settings, SupportsResponse.NONE),
+    "set_room": (SET_ROOM_SCHEMA, _set_room, SupportsResponse.NONE),
+    "set_room_settings": (SET_ROOM_SETTINGS_SCHEMA, _set_room_settings, SupportsResponse.NONE),
+    "set_room_order": (SET_ROOM_ORDER_SCHEMA, _set_room_order, SupportsResponse.OPTIONAL),
+    "start": (START_SCHEMA, _start, SupportsResponse.OPTIONAL),
+    "clean_rooms": (CLEAN_ROOMS_SCHEMA, _clean_rooms, SupportsResponse.NONE),
+    "clean_zones": (CLEAN_ZONES_SCHEMA, _clean_zones, SupportsResponse.NONE),
+    "go_to": (GO_TO_SCHEMA, _go_to, SupportsResponse.NONE),
+    "save_limits": (SAVE_LIMITS_SCHEMA, _save_limits, SupportsResponse.NONE),
+    "split_room": (SPLIT_ROOM_SCHEMA, _split_room, SupportsResponse.NONE),
+    "merge_rooms": (MERGE_ROOMS_SCHEMA, _merge_rooms, SupportsResponse.NONE),
 }
 
 
@@ -210,9 +330,15 @@ def async_setup_services(hass: HomeAssistant) -> callback:
             await runtime.fast_map.async_refresh()
 
     hass.services.async_register(DOMAIN, "refresh_map", refresh_map)
-    for name, (schema, handler) in _SERVICES.items():
+    for name, (schema, handler, supports_response) in _SERVICES.items():
         # HA calls service handlers with the call only; the handlers also need hass.
-        hass.services.async_register(DOMAIN, name, partial(handler, hass), schema=schema)
+        hass.services.async_register(
+            DOMAIN,
+            name,
+            partial(handler, hass),
+            schema=schema,
+            supports_response=supports_response,
+        )
 
     @callback
     def _remove() -> None:

@@ -8,6 +8,7 @@ views resolve theirs from hass.data[DOMAIN].
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from homeassistant.components.roborock.coordinator import RoborockDataUpdateCoordinator
@@ -17,7 +18,9 @@ from homeassistant.helpers import device_registry as dr, entity_registry as er
 from .const import DOMAIN
 from .fast_map import FastMapRefresher
 from .history import CleanHistory
+from .pending import PendingSettings
 from .remote import RemoteSession
+from .room_plan import RoomPlan
 from .schedules import ScheduleManager
 from .settings import RawSettings
 
@@ -29,8 +32,12 @@ class VacuumRuntime:
     coordinator: RoborockDataUpdateCoordinator
     device: dr.DeviceEntry | None
     dock_device: dr.DeviceEntry | None
+    #: What the user calls the vacuum, as of now.
+    name: Callable[[], str]
     fast_map: FastMapRefresher
     settings: RawSettings
+    pending: PendingSettings
+    plan: RoomPlan
     history: CleanHistory
     remote: RemoteSession
     schedules: ScheduleManager

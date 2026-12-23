@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -12,12 +13,14 @@ from pytest_homeassistant.common import (
     async_fire_time_changed,
     async_mock_service,
 )
+from roborock.data import RoborockStateCode
 
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 
 from custom_components.roborock_live_map import schedules as sch
+from custom_components.roborock_live_map.run_state import run_active
 
 NY = ZoneInfo("America/New_York")
 VACUUM = "vacuum.robo"
@@ -173,8 +176,10 @@ async def env(hass: HomeAssistant, freezer):
 import types  # noqa: E402
 
 
-async def _manager(hass, env, slug="duid1"):
-    mgr = sch.ScheduleManager(hass, slug, env.device.id)
+async def _manager(hass, env, slug="duid1", is_active=lambda: False):
+    mgr = sch.ScheduleManager(
+        hass, slug, env.device.id, is_active=is_active, temporary=lambda: None
+    )
     await mgr.async_load()
     mgr.async_start()
     await hass.async_block_till_done()
@@ -290,6 +295,31 @@ async def test_skips_when_already_cleaning(hass, env):
     await _advance(hass, env, "2026-10-28 12:30:00+00:00")
     assert not env.start
     assert mgr.async_list()[0]["last_result"] == "skipped: already cleaning"
+    await mgr.async_stop()
+
+
+@pytest.mark.parametrize(
+    ("state", "entity_state", "result", "starts"),
+    [
+        # Washing the mop between rooms: the vacuum entity says docked.
+        (
+            RoborockStateCode.washing_the_mop,
+            "docked",
+            "skipped: the previous clean is not finished",
+            0,
+        ),
+        # A clean left paused for good must not block schedules forever.
+        (RoborockStateCode.paused, "paused", "ok", 1),
+    ],
+)
+async def test_only_a_clean_being_worked_on_blocks(hass, env, state, entity_state, result, starts):
+    status = types.SimpleNamespace(in_cleaning=3, state=state)
+    mgr = await _manager(hass, env, is_active=partial(run_active, status))
+    await mgr.async_save(sch.validate_schedule_input(_valid(days=list(range(7)))))
+    hass.states.async_set(VACUUM, entity_state)
+    await _advance(hass, env, "2026-10-28 12:30:00+00:00")
+    assert len(env.start) == starts
+    assert mgr.async_list()[0]["last_result"] == result
     await mgr.async_stop()
 
 
