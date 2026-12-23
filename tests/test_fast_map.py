@@ -1,4 +1,4 @@
-"""Status and map stay fresh while cleaning, and the end of a run is noticed."""
+"""Status and map stay fresh while the robot is on the move, and the end of a run is noticed."""
 
 from __future__ import annotations
 
@@ -39,6 +39,36 @@ async def test_the_end_of_a_run_stops_the_fast_refresh(make_rig):
     await rig.advance(5)
     await rig.advance(5)
     assert (rig.robot.reads, rig.coordinator.home_refreshes) == (reads, maps)
+
+
+async def test_the_map_follows_a_drive_without_a_clean_until_he_stands_still(make_rig):
+    rig = await make_rig()
+    await rig.state(State.going_to_target)
+    maps = rig.coordinator.home_refreshes
+    await rig.advance(5)
+    await rig.advance(5)
+    assert rig.coordinator.home_refreshes - maps == 2
+    # On the way home the clean is already over; the last map is the one from the dock.
+    await rig.state(State.returning_home)
+    maps = rig.coordinator.home_refreshes
+    await rig.advance(5)
+    assert rig.coordinator.home_refreshes - maps == 1
+    await rig.state(State.charging)
+    assert rig.coordinator.home_refreshes - maps == 2
+    await rig.advance(5)
+    await rig.advance(5)
+    assert rig.coordinator.home_refreshes - maps == 2
+
+
+async def test_steering_by_hand_keeps_the_connection_free(make_rig):
+    rig = await make_rig()
+    await rig.state(State.remote_control_active)
+    reads, maps = rig.robot.reads, rig.coordinator.home_refreshes
+    await rig.advance(5)
+    await rig.advance(5)
+    assert (rig.robot.reads, rig.coordinator.home_refreshes) == (reads, maps)
+    await rig.state(State.idle)
+    assert rig.coordinator.home_refreshes == maps + 1
 
 
 async def test_full_refresh_at_most_once_a_minute_while_cleaning(make_rig):

@@ -4,7 +4,7 @@ from datetime import timedelta
 
 DOMAIN = "roborock_live_map"
 
-# How often the map is re-fetched while the vacuum is cleaning. The core
+# How often the map is re-fetched while the vacuum is on the move. The core
 # integration only re-fetches every 30 s (IMAGE_CACHE_INTERVAL), which is a
 # cloud rate-limit precaution. On the local stack there is no rate limit; 5 s
 # is fast without the CPU cost upstream reports for 1 s (map parsing is heavy).

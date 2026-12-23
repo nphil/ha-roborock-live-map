@@ -35,6 +35,12 @@ ACTIVE_STATES = frozenset(
     }
 ) | _RETURNING
 
+# Somebody drives the robot by hand.
+_STEERED = frozenset({RoborockStateCode.remote_control_active, RoborockStateCode.manual_mode})
+
+# States in which the robot drives, whether a clean is open or not.
+_DRIVING = frozenset({RoborockStateCode.going_to_target, RoborockStateCode.mapping}) | _RETURNING | _STEERED
+
 # `in_cleaning` (1 whole home, 2 zones, 3 rooms) -> the command that resumes it.
 _RESUME_COMMANDS = {
     1: RoborockCommand.APP_START,
@@ -51,6 +57,16 @@ def run_unfinished(status: Any) -> bool:
 def run_active(status: Any) -> bool:
     """Whether the robot is working on a clean right now."""
     return run_unfinished(status) and status.state in ACTIVE_STATES
+
+
+def on_the_move(status: Any) -> bool:
+    """Whether the robot's place on the map changes now: in a clean, sent somewhere, going home or steered."""
+    return run_active(status) or status.state in _DRIVING
+
+
+def steered(status: Any) -> bool:
+    """Whether somebody drives the robot by hand, so nothing else should use the connection."""
+    return status.state in _STEERED
 
 
 def table_write_pauses(status: Any) -> bool:

@@ -4,7 +4,7 @@
 
 Extra map data and controls for Home Assistant's built-in **Roborock** integration: a live
 map feed for a 3D map card, a map image for the Xiaomi Vacuum Map Card, faster status and
-map updates while the robot is cleaning, house settings with exceptions per room, saved maps
+map updates while the robot is on the move, house settings with exceptions per room, saved maps
 of past cleans, and dock and carpet settings the built-in integration does not offer.
 
 [![Open your Home Assistant instance and open this repository in HACS.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=nphil&repository=ha-roborock-live-map&category=integration)
@@ -28,9 +28,10 @@ with your robot's name.
 - **Live map** (sensor): changes whenever the map is re-scanned and carries the robot's
   position, angle, room and obstacle count. The full map is served over HTTP instead (see
   [For card authors](#for-card-authors)), so paths and grids never reach the database.
-- **Fresh while cleaning**: status and map are re-read every 5 seconds while a clean is
-  running, so progress, "last clean" and the rest stay current. The built-in integration
-  re-reads the map at most every 30 seconds.
+- **Fresh while on the move**: status and map are re-read every 5 seconds while the robot
+  cleans, drives to a spot or goes home, and once more when it stands still, so progress, its
+  place on the map and "last clean" stay current. The built-in integration re-reads the map at
+  most every 30 seconds.
 - **Clean history** (select) and **Clean history map** (image): pick a past run and see its map.
 - **Room order** (sensor): the order rooms are cleaned in.
 - **Room settings** (sensor): how many rooms differ from the house settings (see
@@ -96,9 +97,9 @@ All of them except `refresh_map` take the vacuum's `entity_id`.
 | `roborock_live_map.merge_rooms` | Merge two neighbouring rooms into one. |
 | `roborock_live_map.refresh_map` | Re-read the map from every Roborock now, for example right after editing no-go zones. |
 
-Coordinates are robot millimetres. `clean_zones`, `go_to` and `save_limits` follow the
-formats of the built-in integration and the robot's protocol, but have not been tried on a
-physical robot. `split_room` and `merge_rooms` change the robot's saved map for good: press
+Coordinates are robot millimetres. `clean_zones`, `go_to`, `save_limits` (no-go zones) and
+everything about settings were tried on a Roborock S7 MaxV; no-mop zones and new invisible
+walls go through the same call but were not. `split_room` and `merge_rooms` change the robot's saved map for good: press
 **Back up map** first. Rooms made by a split have no name in your Roborock account and show up
 as "Room N".
 
